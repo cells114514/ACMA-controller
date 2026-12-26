@@ -773,6 +773,12 @@ class Worker:
             tool = 'press_key'
         if spec['kind'] == 'desktop' and tool in {'click', 'double_click', 'right_click'} and hasattr(self.backend, 'window_transition_probe'):
             windows_before = self.backend.cua('list_windows', {}).get('windows', [])
+        if 'fast' in spec:
+            guard = getattr(self, 'fast_guard', None)
+            if (tool != 'click' or not guard or not pointer
+                    or not guard(spec['fast'], pointer, source)):
+                return ('refused', {'dispatched': False, 'error': 'Fast candidate expired or changed'})
+            self.gate()
         result = self.backend.cua(tool, args)
         if result.get('effect') == 'unknown' and windows_before is not None:
             from .window_transition import post_click_window, verify_transition

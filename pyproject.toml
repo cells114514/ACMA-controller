@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acma-controller"
-version = "0.3.0"
+version = "0.3.0+fast.1"
 description = "Model-independent Windows VM control interface and durable execution service"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,7 @@ dependencies = []
 classifiers = ["Development Status :: 3 - Alpha", "Operating System :: Microsoft :: Windows", "Programming Language :: Python :: 3"]
 
 [project.optional-dependencies]
+fast = ["Pillow>=10.4,<13"]
 imaging = ["Pillow>=10.4,<13"]
 
 [project.urls]

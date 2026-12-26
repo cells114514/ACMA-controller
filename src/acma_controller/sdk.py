@@ -34,6 +34,7 @@ class Controller:
         if self._owner is not None:raise ValueError('One active Controller per process; reuse it or close it before rebinding')
         self.directory=Path(directory or runtime_root())
         self.lock=threading.RLock()
+        self.fast_session=None
         self.started=False;self.stopping=threading.Event()
         bind(self.config)
         from . import transport,application_policy
@@ -68,8 +69,25 @@ class Controller:
             finally:self.worker.close()
         self.thread=threading.Thread(target=loop,daemon=True,name='acma-controller');self.thread.start()
 
+    def fast(self, source, model, *, max_age=.5, execute=False, vision=None):
+        """Attach a read-only stream and a pixel locator. Shadow mode by default."""
+        from .fast import FastSession
+        with self.lock:
+            if not self.started or self.store.mode() != 'running' or self.vm.pending():
+                raise ValueError('Resume and reconcile VM operations first')
+            if self.fast_session:
+                if not self.fast_session.closed:
+                    raise ValueError('Close the existing stream first')
+                self.fast_session.close()
+            session = FastSession(self, source, model, max_age=max_age, execute=execute, vision=vision)
+            self.fast_session = session
+            self.worker.fast_guard = session.authorize
+            session.reader.start()
+            return session
+
     def close(self):
         if not self.started:return
+        if self.fast_session:self.fast_session.invalidate()
         self.store.control('pause_requested');self.stopping.set()
         self.thread.join(timeout=2)
         if self.thread.is_alive():
@@ -77,6 +95,7 @@ class Controller:
             raise RuntimeError('Worker is collecting an in-flight result; do not start another controller')
         self.started=False
         if Controller._owner is self:Controller._owner=None
+        if self.fast_session:self.fast_session.close()
 
     def unresolved(self):
         with self.store.db() as db:
@@ -85,6 +104,7 @@ class Controller:
     def control(self,command):
         if command not in {'pause','resume','stop'}:raise ValueError('Unknown control command')
         self.references.clear();self.latest_state.clear()
+        if self.fast_session:self.fast_session.invalidate()
         self.store.control({'pause':'pause_requested','resume':'resume_requested','stop':'stop_requested'}[command])
         return {'controller':self.store.mode(),'unresolved':self.unresolved()}
 
@@ -167,6 +187,7 @@ class Controller:
                 if arguments.pop('coordinate_space')!='screenshot_pixels':raise ValueError('Use original screenshot_pixels or a registered view_pixels mapping')
             if name in vm_tools.READ|vm_tools.MUTATE:
                 if name in vm_tools.MUTATE:
+                    if self.fast_session:self.fast_session.invalidate()
                     if self.store.mode()!='running' or self.unresolved():raise ValueError('Resume the controller and reconcile actions first')
                     self.references.clear();self.latest_state.clear()
                     with self.store.db() as db:
