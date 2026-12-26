@@ -35,6 +35,7 @@ class Controller:
         self.directory=Path(directory or runtime_root())
         self.lock=threading.RLock()
         self.fast_session=None
+        self._fast_wake=threading.Event()
         self.started=False;self.stopping=threading.Event()
         bind(self.config)
         from . import transport,application_policy
@@ -65,7 +66,9 @@ class Controller:
         def loop():
             try:
                 while not self.stopping.is_set():
-                    if not self.worker.tick():self.stopping.wait(.05)
+                    if not self.worker.tick():
+                        self._fast_wake.wait(.05)
+                        self._fast_wake.clear()
             finally:self.worker.close()
         self.thread=threading.Thread(target=loop,daemon=True,name='acma-controller');self.thread.start()
 
@@ -81,6 +84,7 @@ class Controller:
                 self.fast_session.close()
             session = FastSession(self, source, model, max_age=max_age, execute=execute, vision=vision)
             self.fast_session = session
+            self.worker.fast_session = session
             self.worker.fast_guard = session.authorize
             session.reader.start()
             return session

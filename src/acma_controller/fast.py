@@ -14,6 +14,7 @@ class Frame:
     pid: int
     window_id: int
     image: object  # full primary display, physical pixels
+    guest_start_us: int | None = None
 
 
 def fingerprint(image, point):
@@ -31,6 +32,8 @@ class FastSession:
         if str(source.vm_id).lower() != str(controller.config.vm_id).lower():
             raise ValueError("Wrong VM")
         self.controller, self.source, self.model = controller, source, model
+        from .fast_native import NativeSource
+        self.native = source if isinstance(source, NativeSource) else None
         self.max_age, self.execute = max_age, execute
         self.generation = uuid.uuid4().hex
         self.condition = threading.Condition()
@@ -85,7 +88,8 @@ class FastSession:
                         self.cached.clear()
                         if self.busy:
                             raise ValueError("Foreground or display changed during a goal")
-                    self.latest = Frame(last, stamp, f.pid, f.window_id, f.image.copy())
+                    self.latest = Frame(last, stamp, f.pid, f.window_id, f.image.copy(),
+                                        getattr(f, "guest_start_us", None))
                     self.condition.notify_all()
         except Exception as exc:
             self.error = str(exc)
@@ -110,7 +114,7 @@ class FastSession:
                     return f
                 self.condition.wait(min(.05, max(0, deadline-time.monotonic())))
 
-    def submit(self, *, pid, window_id, label, goal, seconds=15):
+    def submit(self, *, pid, window_id, label, goal, seconds=15, expected_value=None):
         if (not 0 < seconds <= 120 or not all(type(x) is int and x > 0 for x in (pid, window_id))
                 or not all(isinstance(x, str) and x.strip() for x in (label, goal))):
             raise ValueError("Expected bounded goal and explicit window and label")
@@ -119,6 +123,9 @@ class FastSession:
             self._check(deadline)
             if self.busy:
                 raise ValueError("One current goal per stream")
+            if expected_value is not None and (not self.native or expected_value not in ("True","False","0","1")):
+                raise ValueError("Expected an explicit native UIA state")
+            self.expected_value = expected_value
             self.busy = True
             future = self.pool.submit(self._guarded_run, (pid, window_id), label, goal, deadline)
             future.add_done_callback(self._cancelled)
@@ -140,22 +147,53 @@ class FastSession:
         c = self.controller
         task = "fast-"+uuid.uuid4().hex
         window = dict(pid=target[0], window_id=target[1])
+        started = time.perf_counter()
         frame = self._frame(target, deadline, self.after)
-        key = (target, label, goal, frame.image.size)
+        key = (target, label, goal, self.expected_value, frame.image.size)
         cache = self.cached.get(key)
+        # Ribbon transitions can briefly hide a previously verified patch.
+        # Give that exact patch a bounded chance to reappear before a costly miss.
+        if cache and self.native:
+            until = min(deadline, time.monotonic() + .22)
+            while fingerprint(frame.image, cache[1]) != cache[2]:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    break
+                with self.condition:
+                    changed = self.condition.wait_for(
+                        lambda: self.closed or self.latest.sequence != frame.sequence, remaining)
+                if not changed:
+                    break
+                frame = self._frame(target, deadline, self.after)
+        acquired = time.perf_counter()
         features = self.vision(frame.image) if self.vision else None
         hit = bool(cache and (not self.vision or self.vision.matches(features, cache[0])) and
                    fingerprint(frame.image, cache[1]) == cache[2])
         point = cache[1] if hit else tuple(self.model(frame.image.copy(), goal))
         if len(point) != 2 or not all(type(x) is int for x in point):
             raise ValueError("Expected one integer pixel pair")
+        located = time.perf_counter()
         digest = fingerprint(frame.image, point)
 
-        def observe():
+        def enqueue(spec):
+            if self.native:
+                spec["native_session"] = self.generation
+            identifier = c.submit(spec, task)
+            c._fast_wake.set()
+            while self.native and time.monotonic() < deadline:
+                row = c.store.get(identifier)
+                if row["state"] not in ("running", "queued"):
+                    return row
+                time.sleep(.003)
+            return c.wait(identifier, max(0, deadline-time.monotonic()))
+
+        def observe(parent=None):
             self._check(deadline)
             spec = dict(vm_id=c.config.vm_id, kind="observe", tool="get_window_state",
                         arguments=dict(**window, tree_format="elements", include_screenshot=False))
-            return c.wait(c.submit(spec, task), max(0, deadline-time.monotonic()))
+            if self.native and parent:
+                spec["native_parent"] = parent
+            return enqueue(spec)
 
         with c.lock:
             if c.unresolved() or c.vm.pending():
@@ -170,6 +208,8 @@ class FastSession:
             if len(matches) != 1 or not matches[0].get("element_token"):
                 raise ValueError("Expected one named actionable element")
             element = matches[0]
+            if self.expected_value is not None and self.expected_value == element.get("value"):
+                raise ValueError("Target already in requested state")
             rect = element["frame"]
             for v, axis, size in zip(point, "xy", "wh"):
                 if not rect[axis] <= v < rect[axis]+rect[size]:
@@ -184,7 +224,10 @@ class FastSession:
                 self.cached[key] = features, point, digest
             info = dict(generation=self.generation, task=task, source=before["id"],
                         sequence=frame.sequence, checked=fresh.sequence, point=list(point),
-                        cache_hit=hit, label=label)
+                        cache_hit=hit, label=label, expected_value=self.expected_value,
+                        decision_capture_us=frame.guest_start_us,
+                        timing=dict(start=started, acquired=acquired, located=located,
+                                    checked=time.perf_counter()))
             if not self.execute:
                 return dict(candidate=info, dispatched=False)
             args = dict(**window, element_token=element["element_token"], delivery_mode="foreground")
@@ -194,8 +237,7 @@ class FastSession:
                 self._check(deadline)
                 self.ticket = (info, target, deadline, digest, frame.image.size)
             try:
-                identifier = c.submit(spec, task)
-                row = c.wait(identifier, max(0, deadline-time.monotonic()))
+                row = enqueue(spec)
             finally:
                 with self.condition:
                     self.ticket = None
@@ -207,12 +249,26 @@ class FastSession:
                 return result
             if row["state"] in ("succeeded", "unverified"):
                 try:
-                    readback = result["readback"] = observe()
+                    readback = result["readback"] = observe(row["id"])
                     observed = readback.get("result") or {}
                     if (readback["state"] != "succeeded"
                             or (observed.get("pid"), observed.get("window_id")) != target):
                         self.invalidate()
                         result["readback_error"] = "Missing or foreign observation"
+                    elif self.native:
+                        # The next inference must start on a capture made after this
+                        # independent read, even if its pixels are unchanged.
+                        self.after = time.monotonic()
+                        found = [e for e in observed["elements"] if e["label"] == label
+                                 and e["type_id"] == element["type_id"]]
+                        event = observed["event"]
+                        result["event_matched"] = bool(event and len(found) == 1
+                                                      and event["value"] == found[0]["value"])
+                        if self.expected_value is not None:
+                            result["verified"] = (len(found) == 1 and found[0]["value"] == self.expected_value
+                                                  and observed["parent_action_id"] == row["id"])
+                            if not result["verified"]:
+                                self.invalidate()
                 except Exception as exc:
                     self.invalidate()
                     result["readback_error"] = str(exc)
@@ -229,6 +285,10 @@ class FastSession:
             _, target, deadline, digest, size = ticket
             try:
                 f = self._frame(target, deadline)
-                return f.image.size == size and fingerprint(f.image, info["point"]) == digest
+                if f.image.size != size or fingerprint(f.image, info["point"]) != digest:
+                    return False
+                if self.native:
+                    self.native.validation_capture_us = f.guest_start_us
+                return True
             except ValueError:
                 return False

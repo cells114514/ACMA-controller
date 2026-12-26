@@ -730,6 +730,22 @@ class Worker:
             return ('unknown', {'job_id': job_id, 'error': 'Command result deadline elapsed; no repeat execution'})
         args = dict(spec.get('arguments', {}))
         tool = spec['tool']
+        native = None
+        if "native_session" in spec:
+            session = getattr(self, "fast_session", None)
+            if (not session or session.closed or not session.native
+                    or spec["native_session"] != session.generation
+                    or (args.get("pid"), args.get("window_id")) != session.native.target):
+                return ("refused", {"dispatched": False, "error": "Native session expired"})
+            native = session.native
+            if tool == "get_window_state" and spec["kind"] == "observe":
+                try:
+                    return ("succeeded", native.observe(spec.get("native_parent")))
+                except Exception as error:
+                    session.invalidate()
+                    return ("failed", {"error": str(error), "dispatched": False})
+            if tool != "click" or not spec.get("fast"):
+                return ("refused", {"dispatched": False, "error": "Native command not authorized"})
         focus = None
         inputs = bind_input(spec)
         pointer = None
@@ -755,9 +771,9 @@ class Worker:
                     source = self.store.pointer_source(spec) if identity else self.store.pointer_source(spec)
                 except ValueError as error:
                     return ('refused', {'effect': 'refused', 'error': str(error), 'input': inputs})
-                if not hasattr(self.backend, 'pointer_probe'):
+                if not native and not hasattr(self.backend, 'pointer_probe'):
                     return ('refused', {'effect': 'refused', 'error': 'Pointer validation backend unavailable', 'input': inputs})
-                pointer = self.backend.pointer_probe(args, source)
+                pointer = (native or self.backend).pointer_probe(args, source)
                 pointer['expected_label'] = source.get('expected_label')
                 if not pointer.get('confirmed'):
                     return ('refused', {'effect': 'refused', 'error': 'Pointer hit/occlusion validation failed', 'input': inputs, 'pointer_verification': pointer})
@@ -771,7 +787,7 @@ class Worker:
             keys = args.pop('keys')
             args['key'], args['modifiers'] = (keys[-1], keys[:-1])
             tool = 'press_key'
-        if spec['kind'] == 'desktop' and tool in {'click', 'double_click', 'right_click'} and hasattr(self.backend, 'window_transition_probe'):
+        if not native and spec['kind'] == 'desktop' and tool in {'click', 'double_click', 'right_click'} and hasattr(self.backend, 'window_transition_probe'):
             windows_before = self.backend.cua('list_windows', {}).get('windows', [])
         if 'fast' in spec:
             guard = getattr(self, 'fast_guard', None)
@@ -779,7 +795,7 @@ class Worker:
                     or not guard(spec['fast'], pointer, source)):
                 return ('refused', {'dispatched': False, 'error': 'Fast candidate expired or changed'})
             self.gate()
-        result = self.backend.cua(tool, args)
+        result = native.dispatch(action_id, args) if native else self.backend.cua(tool, args)
         if result.get('effect') == 'unknown' and windows_before is not None:
             from .window_transition import post_click_window, verify_transition
             candidate = post_click_window(result.get('error'))
@@ -858,7 +874,10 @@ class Worker:
                     generation=row[0] if row else 'initial'
                     command_path=spec['kind'] in {'command','shell_control'} or spec.get('tool')=='shell_status'
                     generation=(generation,'command' if command_path else 'desktop')
-                    if self.guest_generation!=generation:
+                    # NativeSource already authenticated both lanes and read the bound
+                    # window. execute() checks generation and never falls back to SSH.
+                    native_path = ("native_session" in spec and spec.get("tool") in ("get_window_state", "click"))
+                    if self.guest_generation!=generation and not native_path:
                         try:
                             if command_path:
                                 if hasattr(self.backend,'prepare_transport'):self.backend.prepare_transport()

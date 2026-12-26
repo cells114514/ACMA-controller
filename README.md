@@ -1,6 +1,6 @@
 # ACMA Controller
 
-> **fast 分支 · 0.3.0+fast.1** · [流式观察、视觉缓存与单步定位](docs/FAST.md)。Python SDK 通过 `Controller.fast()` 启用，默认只生成候选。
+> **fast 分支 · 0.3.0+fast.2** · [流式观察、视觉缓存与单步定位](docs/FAST.md)。[DXGI、UIA 订阅与异步回读](docs/NATIVE.md) · Python SDK 通过 `Controller.fast()` 启用，默认只生成候选。
 
 **面向 Agent 的 Windows 虚拟机控制接口与执行服务。**
 **A Windows VM control interface and execution service for agents.**

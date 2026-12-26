@@ -59,4 +59,4 @@ guest(service, generation, key)
 
 在仓库根目录执行 python -m unittest discover -s tests。缺少 hv-duplex 时通道测试会跳过。专项覆盖本地套接字、模拟访客机、真实 SDK / SQLite / Worker、画面变化与断序、过期帧、错窗、重复标签、末次查窗暂停和缺失回读。
 
-当前版本仍依靠现有控制器执行和按需读取 UIA，未接入实验版 DXGI、UIA 事件订阅或分离输入 ACK。尚未在跨 VM 的正式部署中验证此新协议和真实点击。未修改 ACMA 主工程。
+以上 HyperVSource 为兼容通道。fast.2 新增 [NativeSource 原生通道](NATIVE.md)，支持 DXGI、UIA 事件订阅和异步输入 ACK，已在 Hyper-V 访客机上测试。两种协议使用各自的访客机程序。
